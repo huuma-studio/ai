@@ -129,14 +129,9 @@ export async function connect(
 
   // Best-effort version probe (spec 2026-07-28: server/discover).
   // The SDK exposes the negotiated version via getServerVersion() after
-  // the initialize handshake.  We log but never fail on its absence —
+  // the initialize handshake.  We probe without failing on its absence —
   // a server that doesn't report a version is still usable.
-  const serverVersion = client.getServerVersion();
-  if (serverVersion) {
-    // Stored for diagnostics; not currently surfaced but available for
-    // future feature-gating based on protocol version.
-    void serverVersion;
-  }
+  client.getServerVersion();
 
   return {
     async listTools({ signal } = {}) {

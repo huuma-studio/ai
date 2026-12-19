@@ -127,7 +127,6 @@ export interface OllamaGenerateOptions {
 export class OllamaModel implements BaseModel<OllamaModels> {
   private client: Ollama;
   private config: Partial<Config>;
-  private host?: string;
 
   /**
    * Creates a new OllamaModel instance.
