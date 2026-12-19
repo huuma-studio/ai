@@ -501,12 +501,23 @@ interface PendingToolCall {
   argumentsJSON: string;
 }
 
+interface ThinkingStreamState {
+  pendingText: string;
+  unsignedBlocks: MistralThinkingBlockMeta[];
+  seenSignature: boolean;
+}
+
 async function* streamCompletions(
   stream: AsyncIterable<CompletionEvent>,
   modelId: MistralModels,
 ): AsyncGenerator<ModelResult<MistralModels>> {
   const pendingToolCalls: Record<number, PendingToolCall> = {};
   const seenToolCallIndexes = new Set<number>();
+  const thinkingState: ThinkingStreamState = {
+    pendingText: "",
+    unsignedBlocks: [],
+    seenSignature: false,
+  };
   let maxSeenToolCallIndex = -1;
   let usage: ModelUsage | undefined;
 
@@ -522,12 +533,28 @@ async function* streamCompletions(
       continue;
     }
 
-    const message = modelMessageFromDelta(choice.delta);
+    const message = modelMessageFromDelta(choice.delta, thinkingState);
     if (isPopulatedModelMessage(message)) {
       yield { modelId, messages: [message] };
     }
 
     const toolCallDeltas = choice.delta.toolCalls ?? [];
+    if (toolCallDeltas.length > 0) {
+      const flushed = flushPendingThinking(thinkingState);
+      if (flushed) {
+        yield {
+          modelId,
+          messages: [
+            {
+              role: "model",
+              contents: [],
+              toolCalls: [],
+              thinkingMeta: { blocks: [flushed] },
+            },
+          ],
+        };
+      }
+    }
     const currentIndexes = toolCallDeltas.map((tc) => tc.index ?? 0);
 
     // Update pending calls first so we do not lose deltas that complete a
@@ -570,6 +597,21 @@ async function* streamCompletions(
     }
   }
 
+  const trailingThinking = flushPendingThinking(thinkingState);
+  if (trailingThinking) {
+    yield {
+      modelId,
+      messages: [
+        {
+          role: "model",
+          contents: [],
+          toolCalls: [],
+          thinkingMeta: { blocks: [trailingThinking] },
+        },
+      ],
+    };
+  }
+
   yield* flushPendingToolCalls(pendingToolCalls, modelId);
 
   if (usage) {
@@ -609,7 +651,10 @@ function* flushPendingToolCalls(
   }
 }
 
-function modelMessageFromDelta(delta: DeltaMessage): ModelMessage {
+function modelMessageFromDelta(
+  delta: DeltaMessage,
+  thinkingState: ThinkingStreamState,
+): ModelMessage {
   const message: ModelMessage = {
     role: "model",
     contents: [],
@@ -617,30 +662,72 @@ function modelMessageFromDelta(delta: DeltaMessage): ModelMessage {
   };
 
   if (typeof delta.content === "string" && delta.content) {
+    const flushed = flushPendingThinking(thinkingState);
+    if (flushed) {
+      message.thinkingMeta = { blocks: [flushed] };
+    }
     message.contents.push({ text: delta.content });
   } else if (Array.isArray(delta.content)) {
-    const signatures: string[] = [];
+    const blocks: MistralThinkingBlockMeta[] = [];
 
     for (const chunk of delta.content) {
       if (isThinkChunk(chunk)) {
         const thinkingText = thinkingTextFrom(chunk);
         if (thinkingText) {
           message.thinking = (message.thinking ?? "") + thinkingText;
+          thinkingState.pendingText += thinkingText;
         }
-        if (typeof chunk.signature === "string" && chunk.signature) {
-          signatures.push(chunk.signature);
+        const signature =
+          typeof chunk.signature === "string" && chunk.signature ? chunk.signature : undefined;
+        if (signature) {
+          thinkingState.seenSignature = true;
+          if (thinkingState.unsignedBlocks.length > 0) {
+            blocks.push(...thinkingState.unsignedBlocks);
+            thinkingState.unsignedBlocks = [];
+          }
+          blocks.push({
+            type: "thinking",
+            thinking: thinkingState.pendingText,
+            signature,
+          });
+          thinkingState.pendingText = "";
+        } else if (chunk.closed) {
+          const flushed = flushPendingThinking(thinkingState);
+          if (flushed) {
+            blocks.push(flushed);
+          }
         }
       } else if (isTextChunk(chunk) && chunk.text) {
+        const flushed = flushPendingThinking(thinkingState);
+        if (flushed) {
+          blocks.push(flushed);
+        }
         message.contents.push({ text: chunk.text });
       }
     }
 
-    if (signatures.length > 0) {
-      message.thinkingMeta = { signature: signatures.at(-1)! };
+    if (blocks.length > 0) {
+      message.thinkingMeta = { blocks };
     }
   }
 
   return message;
+}
+
+function flushPendingThinking(state: ThinkingStreamState): MistralThinkingBlockMeta | undefined {
+  if (!state.pendingText) {
+    return undefined;
+  }
+  const block: MistralThinkingBlockMeta = {
+    type: "thinking",
+    thinking: state.pendingText,
+  };
+  state.pendingText = "";
+  if (state.seenSignature) {
+    return block;
+  }
+  state.unsignedBlocks.push(block);
+  return undefined;
 }
 
 function isPopulatedModelMessage(message: ModelMessage): boolean {

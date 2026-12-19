@@ -1596,13 +1596,125 @@ test("MistralModel.stream yields thinking deltas, signatures, and text chunks", 
     contents: [],
     toolCalls: [],
     thinking: "Step 2.",
-    thinkingMeta: { signature: "sig-stream" },
+    thinkingMeta: {
+      blocks: [
+        {
+          type: "thinking",
+          thinking: "Step 1. Step 2.",
+          signature: "sig-stream",
+        },
+      ],
+    },
   });
   expect(results[2].messages[0]).toStrictEqual({
     role: "model",
     contents: [{ text: "Final answer." }],
     toolCalls: [],
   });
+});
+
+test("MistralModel.stream preserves multiple signed thinking chunks in one delta and round-trips them", async () => {
+  const model = new MistralModel({
+    apiKey: "test-key",
+    httpClient: new HTTPClient({
+      fetcher: (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/v1/chat/completions")) {
+          return Promise.resolve(new Response("Not found", { status: 404 }));
+        }
+        const encoder = new TextEncoder();
+        const chunks = [
+          {
+            id: "1",
+            model: "zai-glm-5-3",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: [
+                    {
+                      type: "thinking",
+                      thinking: [{ type: "text", text: "First block." }],
+                      signature: "sig-1",
+                      closed: true,
+                    },
+                    {
+                      type: "thinking",
+                      thinking: [{ type: "text", text: "Second block." }],
+                      signature: "sig-2",
+                      closed: true,
+                    },
+                    { type: "text", text: "Answer." },
+                  ],
+                },
+                finish_reason: "stop",
+              },
+            ],
+          },
+        ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+            }
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+        );
+      },
+    }),
+  });
+
+  const stream = await model.stream({
+    modelId: "zai-glm-5-3",
+    messages: [{ role: "user", contents: "Think twice." }],
+  });
+
+  const results = [];
+  for await (const chunk of stream) {
+    results.push(chunk);
+  }
+
+  expect(results.length).toStrictEqual(1);
+  const streamed = results[0].messages[0] as ModelMessage;
+  expect(streamed).toStrictEqual({
+    role: "model",
+    contents: [{ text: "Answer." }],
+    toolCalls: [],
+    thinking: "First block.Second block.",
+    thinkingMeta: {
+      blocks: [
+        { type: "thinking", thinking: "First block.", signature: "sig-1" },
+        { type: "thinking", thinking: "Second block.", signature: "sig-2" },
+      ],
+    },
+  });
+
+  expect(mistralMessagesFrom([streamed])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "thinking",
+          thinking: [{ type: "text", text: "First block." }],
+          signature: "sig-1",
+        },
+        {
+          type: "thinking",
+          thinking: [{ type: "text", text: "Second block." }],
+          signature: "sig-2",
+        },
+        { type: "text", text: "Answer." },
+      ],
+    },
+  ]);
 });
 
 test("mistral factory returns MistralModel instance", () => {
