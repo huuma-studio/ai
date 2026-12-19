@@ -302,8 +302,7 @@ test("mcp - agent end-to-end through Agent.run", async () => {
     ];
 
     const model: BaseModel<string> = {
-      generate(args: unknown): Promise<ModelResult<string>> {
-        void args;
+      generate(): Promise<ModelResult<string>> {
         const messages = responses.shift();
         return messages
           ? Promise.resolve({ modelId: "stub", messages })

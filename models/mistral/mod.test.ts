@@ -447,6 +447,120 @@ test("mistralMessagesFrom keeps assistant with only tool calls", () => {
   expect(((result[0] as { toolCalls?: unknown[] }).toolCalls ?? []).length).toStrictEqual(1);
 });
 
+test("mistralMessagesFrom round-trips thinking alongside text", () => {
+  const msg: Message = {
+    role: "model",
+    contents: [{ text: "42" }],
+    toolCalls: [],
+    thinking: "Let me compute this.",
+  };
+
+  expect(mistralMessagesFrom([msg])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: [{ type: "text", text: "Let me compute this." }] },
+        { type: "text", text: "42" },
+      ],
+    },
+  ]);
+});
+
+test("mistralMessagesFrom round-trips thinking alongside tool calls without text", () => {
+  const msg: Message = {
+    role: "model",
+    contents: [
+      { toolCall: { id: "call12345", name: "read_file", props: props({ path: "a.ts" }) } },
+    ],
+    toolCalls: [{ id: "call12345", name: "read_file", props: props({ path: "a.ts" }) }],
+    thinking: "I should inspect a.ts first.",
+  };
+
+  expect(mistralMessagesFrom([msg])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: [{ type: "text", text: "I should inspect a.ts first." }] },
+      ],
+      toolCalls: [
+        {
+          id: "call12345",
+          type: "function",
+          function: { name: "read_file", arguments: '{"path":"a.ts"}' },
+        },
+      ],
+    },
+  ]);
+});
+
+test("mistralMessagesFrom keeps thinking-only assistant messages", () => {
+  const msg: Message = {
+    role: "model",
+    contents: [],
+    toolCalls: [],
+    thinking: "Still thinking...",
+  };
+
+  expect(mistralMessagesFrom([msg])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: [{ type: "text", text: "Still thinking..." }] }],
+    },
+  ]);
+});
+
+test("mistralMessagesFrom replays thinking with signature metadata", () => {
+  const msg: Message = {
+    role: "model",
+    contents: [{ text: "Done." }],
+    toolCalls: [],
+    thinking: "Reasoning step.",
+    thinkingMeta: { signature: "sig-1" },
+  };
+
+  expect(mistralMessagesFrom([msg])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "thinking",
+          thinking: [{ type: "text", text: "Reasoning step." }],
+          signature: "sig-1",
+        },
+        { type: "text", text: "Done." },
+      ],
+    },
+  ]);
+});
+
+test("mistralMessagesFrom replays ordered thinkingMeta.blocks", () => {
+  const msg: Message = {
+    role: "model",
+    contents: [{ text: "Final answer." }],
+    toolCalls: [],
+    thinking: "First.Second.",
+    thinkingMeta: {
+      blocks: [
+        { type: "thinking", thinking: "First.", signature: "sig-1" },
+        { type: "thinking", thinking: "", signature: "sig-empty" },
+        { type: "thinking", thinking: "Second." },
+      ],
+    },
+  };
+
+  expect(mistralMessagesFrom([msg])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: [{ type: "text", text: "First." }], signature: "sig-1" },
+        { type: "thinking", thinking: [], signature: "sig-empty" },
+        { type: "thinking", thinking: [{ type: "text", text: "Second." }] },
+        { type: "text", text: "Final answer." },
+      ],
+    },
+  ]);
+});
+
 test("mistralMessagesFrom converts tool message with multiple tool results", () => {
   const msg: ToolMessage = {
     role: "tool",
@@ -1214,6 +1328,393 @@ test("MistralModel.stream emits earlier tool call when a new index starts", asyn
   expect(second.toolCalls[0].id).toStrictEqual("call_2");
   expect(second.toolCalls[0].name).toStrictEqual("tool_b");
   expect(second.toolCalls[0].props).toStrictEqual(props({ b: 2 }));
+});
+
+test("MistralModel.generate extracts thinking chunks and round-trips them across tool turns", async () => {
+  const bodies: Record<string, unknown>[] = [];
+
+  const model = new MistralModel({
+    apiKey: "test-key",
+    httpClient: new HTTPClient({
+      fetcher: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/v1/chat/completions")) {
+          return new Response("Not found", { status: 404 });
+        }
+        bodies.push(await requestBodyFrom(input, init));
+        if (bodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-1",
+              object: "chat.completion",
+              created: 1677652288,
+              model: "zai-glm-5-3",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: [
+                      {
+                        type: "thinking",
+                        thinking: [
+                          { type: "text", text: "Need to check weather. " },
+                          { type: "text", text: "Calling tool." },
+                        ],
+                        signature: "sig-round-1",
+                        closed: true,
+                      },
+                    ],
+                    tool_calls: [
+                      {
+                        id: "abc123456",
+                        type: "function",
+                        function: { name: "get_weather", arguments: '{"city":"Bern"}' },
+                      },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+              usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-2",
+            object: "chat.completion",
+            created: 1677652289,
+            model: "zai-glm-5-3",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "thinking",
+                      thinking: [{ type: "text", text: "It is sunny." }],
+                      closed: true,
+                    },
+                    { type: "text", text: "It is sunny in Bern." },
+                  ],
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 12, total_tokens: 32 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    }),
+  });
+
+  const first = await model.generate({
+    modelId: "zai-glm-5-3",
+    messages: [{ role: "user", contents: "Weather in Bern?" }],
+  });
+
+  const firstMsg = first.messages[0] as ModelMessage;
+  expect(firstMsg.thinking).toStrictEqual("Need to check weather. Calling tool.");
+  expect(firstMsg.thinkingMeta).toStrictEqual({
+    blocks: [
+      {
+        type: "thinking",
+        thinking: "Need to check weather. Calling tool.",
+        signature: "sig-round-1",
+      },
+    ],
+  });
+  expect(firstMsg.toolCalls).toStrictEqual([
+    { id: "abc123456", name: "get_weather", props: props({ city: "Bern" }) },
+  ]);
+
+  const second = await model.generate({
+    modelId: "zai-glm-5-3",
+    messages: [
+      { role: "user", contents: "Weather in Bern?" },
+      firstMsg,
+      {
+        role: "tool",
+        contents: [
+          {
+            toolResult: {
+              id: "abc123456",
+              name: "get_weather",
+              result: { output: "Sunny, 20C" },
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  expect(bodies[1].messages).toStrictEqual([
+    { role: "user", content: "Weather in Bern?" },
+    {
+      role: "assistant",
+      prefix: false,
+      content: [
+        {
+          type: "thinking",
+          thinking: [{ type: "text", text: "Need to check weather. Calling tool." }],
+          signature: "sig-round-1",
+        },
+      ],
+      tool_calls: [
+        {
+          id: "abc123456",
+          index: 0,
+          type: "function",
+          function: { name: "get_weather", arguments: '{"city":"Bern"}' },
+        },
+      ],
+    },
+    { role: "tool", content: "Sunny, 20C", tool_call_id: "abc123456", name: "get_weather" },
+  ]);
+
+  const secondMsg = second.messages[0] as ModelMessage;
+  expect(secondMsg.thinking).toStrictEqual("It is sunny.");
+  expect(secondMsg.thinkingMeta).toStrictEqual(undefined);
+  expect(secondMsg.contents).toStrictEqual([{ text: "It is sunny in Bern." }]);
+});
+
+test("MistralModel.stream yields thinking deltas, signatures, and text chunks", async () => {
+  const model = new MistralModel({
+    apiKey: "test-key",
+    httpClient: new HTTPClient({
+      fetcher: (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/v1/chat/completions")) {
+          return Promise.resolve(new Response("Not found", { status: 404 }));
+        }
+        const encoder = new TextEncoder();
+        const chunks = [
+          {
+            id: "1",
+            model: "deepseek-v4-1-flash-1017",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: [{ type: "thinking", thinking: [{ type: "text", text: "Step 1. " }] }],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            id: "1",
+            model: "deepseek-v4-1-flash-1017",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: [
+                    {
+                      type: "thinking",
+                      thinking: [{ type: "text", text: "Step 2." }],
+                      signature: "sig-stream",
+                      closed: true,
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            id: "1",
+            model: "deepseek-v4-1-flash-1017",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: [{ type: "thinking", thinking: [], closed: true }],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            id: "1",
+            model: "deepseek-v4-1-flash-1017",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: [{ type: "text", text: "Final answer." }],
+                },
+                finish_reason: "stop",
+              },
+            ],
+          },
+        ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+            }
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+        );
+      },
+    }),
+  });
+
+  const stream = await model.stream({
+    modelId: "deepseek-v4-1-flash-1017",
+    messages: [{ role: "user", contents: "Explain." }],
+  });
+
+  const results = [];
+  for await (const chunk of stream) {
+    results.push(chunk);
+  }
+
+  expect(results.length).toStrictEqual(3);
+  expect(results[0].messages[0]).toStrictEqual({
+    role: "model",
+    contents: [],
+    toolCalls: [],
+    thinking: "Step 1. ",
+  });
+  expect(results[1].messages[0]).toStrictEqual({
+    role: "model",
+    contents: [],
+    toolCalls: [],
+    thinking: "Step 2.",
+    thinkingMeta: {
+      blocks: [
+        {
+          type: "thinking",
+          thinking: "Step 1. Step 2.",
+          signature: "sig-stream",
+        },
+      ],
+    },
+  });
+  expect(results[2].messages[0]).toStrictEqual({
+    role: "model",
+    contents: [{ text: "Final answer." }],
+    toolCalls: [],
+  });
+});
+
+test("MistralModel.stream preserves multiple signed thinking chunks in one delta and round-trips them", async () => {
+  const model = new MistralModel({
+    apiKey: "test-key",
+    httpClient: new HTTPClient({
+      fetcher: (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/v1/chat/completions")) {
+          return Promise.resolve(new Response("Not found", { status: 404 }));
+        }
+        const encoder = new TextEncoder();
+        const chunks = [
+          {
+            id: "1",
+            model: "zai-glm-5-3",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: [
+                    {
+                      type: "thinking",
+                      thinking: [{ type: "text", text: "First block." }],
+                      signature: "sig-1",
+                      closed: true,
+                    },
+                    {
+                      type: "thinking",
+                      thinking: [{ type: "text", text: "Second block." }],
+                      signature: "sig-2",
+                      closed: true,
+                    },
+                    { type: "text", text: "Answer." },
+                  ],
+                },
+                finish_reason: "stop",
+              },
+            ],
+          },
+        ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+            }
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+        );
+      },
+    }),
+  });
+
+  const stream = await model.stream({
+    modelId: "zai-glm-5-3",
+    messages: [{ role: "user", contents: "Think twice." }],
+  });
+
+  const results = [];
+  for await (const chunk of stream) {
+    results.push(chunk);
+  }
+
+  expect(results.length).toStrictEqual(1);
+  const streamed = results[0].messages[0] as ModelMessage;
+  expect(streamed).toStrictEqual({
+    role: "model",
+    contents: [{ text: "Answer." }],
+    toolCalls: [],
+    thinking: "First block.Second block.",
+    thinkingMeta: {
+      blocks: [
+        { type: "thinking", thinking: "First block.", signature: "sig-1" },
+        { type: "thinking", thinking: "Second block.", signature: "sig-2" },
+      ],
+    },
+  });
+
+  expect(mistralMessagesFrom([streamed])).toStrictEqual([
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "thinking",
+          thinking: [{ type: "text", text: "First block." }],
+          signature: "sig-1",
+        },
+        {
+          type: "thinking",
+          thinking: [{ type: "text", text: "Second block." }],
+          signature: "sig-2",
+        },
+        { type: "text", text: "Answer." },
+      ],
+    },
+  ]);
 });
 
 test("mistral factory returns MistralModel instance", () => {

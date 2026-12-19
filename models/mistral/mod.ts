@@ -25,6 +25,7 @@ import type {
   ContentChunk,
   DeltaMessage,
   SystemMessage as MistralSystemMessage,
+  ThinkChunk,
   Tool as MistralTool,
   ToolMessage as MistralToolMessage,
   UsageInfo,
@@ -146,6 +147,19 @@ type ToolLike = {
 };
 
 /**
+ * Per-block thinking metadata stored in `thinkingMeta.blocks`.
+ *
+ * Mistral reasoning models (and hosted third-party reasoning models such as
+ * DeepSeek and GLM) return thinking as `type: "thinking"` content chunks that
+ * may carry an optional replay `signature`.
+ */
+export type MistralThinkingBlockMeta = {
+  type: "thinking";
+  thinking: string;
+  signature?: string;
+};
+
+/**
  * Wrapper around the official Mistral SDK providing a unified
  * {@link BaseModel} interface.
  */
@@ -209,9 +223,9 @@ export class MistralModel implements BaseModel<MistralModels> {
   /**
    * Sends a streaming chat completion request.
    *
-   * The stream yields incremental {@link ModelResult} chunks with text deltas
-   * and completed tool calls. If the provider reports usage on a final chunk,
-   * a usage-only result is emitted at the end.
+   * The stream yields incremental {@link ModelResult} chunks with text and
+   * thinking deltas and completed tool calls. If the provider reports usage
+   * on a final chunk, a usage-only result is emitted at the end.
    *
    * @param options Generation options including model ID, messages, and optional tools.
    * @returns An async generator yielding normalized {@link ModelResult} chunks.
@@ -251,7 +265,11 @@ export class MistralModel implements BaseModel<MistralModels> {
  * Mistral chat completions API.
  *
  * A top-level `system` prompt is sent as the first `role: "system"` message.
- * Existing system messages in the history keep their role.
+ * Existing system messages in the history keep their role. Thinking captured
+ * on model messages (`thinking` and optional `thinkingMeta` signatures) is
+ * round-tripped as `type: "thinking"` content chunks so reasoning models
+ * (including hosted DeepSeek and GLM models) keep reasoning state across
+ * tool-call iterations.
  */
 export function mistralMessagesFrom(
   messages: Message[],
@@ -296,7 +314,8 @@ export function mistralMessagesFrom(
       }
     } else if (message.role === "model") {
       const textParts = message.contents.filter((c): c is TextContent => "text" in c);
-      const content = textParts.length > 0 ? textParts.map((c) => c.text).join("") : null;
+      const text = textParts.length > 0 ? textParts.map((c) => c.text).join("") : null;
+      const thinkingChunks = mistralThinkingChunksFrom(message);
       const toolCalls = modelToolCallsFrom(message).map((tc) => ({
         id: tc.id,
         type: "function" as const,
@@ -308,15 +327,21 @@ export function mistralMessagesFrom(
 
       // Skip fully empty assistant messages. Mistral rejects a message
       // with neither `content` nor `tool_calls`.
-      if (content === null && toolCalls.length === 0) {
+      if (text === null && thinkingChunks.length === 0 && toolCalls.length === 0) {
         continue;
       }
 
       const assistantMessage: AssistantMessage = {
         role: "assistant",
       };
-      if (content !== null) {
-        assistantMessage.content = content;
+      if (thinkingChunks.length > 0) {
+        const chunks: ContentChunk[] = [...thinkingChunks];
+        if (text !== null) {
+          chunks.push({ type: "text", text });
+        }
+        assistantMessage.content = chunks;
+      } else if (text !== null) {
+        assistantMessage.content = text;
       }
       if (toolCalls.length > 0) {
         assistantMessage.toolCalls = toolCalls;
@@ -420,10 +445,34 @@ function modelMessageFrom(message: AssistantMessage | undefined): ModelMessage {
   if (typeof message.content === "string" && message.content) {
     result.contents.push({ text: message.content });
   } else if (Array.isArray(message.content)) {
+    const thinkingBlocks: MistralThinkingBlockMeta[] = [];
+    let hasSignature = false;
+
     for (const chunk of message.content) {
-      if (typeof chunk === "object" && chunk !== null && "text" in chunk) {
-        result.contents.push({ text: (chunk as TextChunk).text });
+      if (isThinkChunk(chunk)) {
+        const thinkingText = thinkingTextFrom(chunk);
+        if (thinkingText) {
+          result.thinking = (result.thinking ?? "") + thinkingText;
+        }
+        const signature =
+          typeof chunk.signature === "string" && chunk.signature ? chunk.signature : undefined;
+        if (signature) {
+          hasSignature = true;
+        }
+        if (thinkingText || signature) {
+          thinkingBlocks.push({
+            type: "thinking",
+            thinking: thinkingText,
+            ...(signature ? { signature } : {}),
+          });
+        }
+      } else if (isTextChunk(chunk) && chunk.text) {
+        result.contents.push({ text: chunk.text });
       }
+    }
+
+    if (hasSignature) {
+      result.thinkingMeta = { blocks: thinkingBlocks };
     }
   }
 
@@ -452,12 +501,23 @@ interface PendingToolCall {
   argumentsJSON: string;
 }
 
+interface ThinkingStreamState {
+  pendingText: string;
+  unsignedBlocks: MistralThinkingBlockMeta[];
+  seenSignature: boolean;
+}
+
 async function* streamCompletions(
   stream: AsyncIterable<CompletionEvent>,
   modelId: MistralModels,
 ): AsyncGenerator<ModelResult<MistralModels>> {
   const pendingToolCalls: Record<number, PendingToolCall> = {};
   const seenToolCallIndexes = new Set<number>();
+  const thinkingState: ThinkingStreamState = {
+    pendingText: "",
+    unsignedBlocks: [],
+    seenSignature: false,
+  };
   let maxSeenToolCallIndex = -1;
   let usage: ModelUsage | undefined;
 
@@ -473,12 +533,28 @@ async function* streamCompletions(
       continue;
     }
 
-    const message = modelMessageFromDelta(choice.delta);
+    const message = modelMessageFromDelta(choice.delta, thinkingState);
     if (isPopulatedModelMessage(message)) {
       yield { modelId, messages: [message] };
     }
 
     const toolCallDeltas = choice.delta.toolCalls ?? [];
+    if (toolCallDeltas.length > 0) {
+      const flushed = flushPendingThinking(thinkingState);
+      if (flushed) {
+        yield {
+          modelId,
+          messages: [
+            {
+              role: "model",
+              contents: [],
+              toolCalls: [],
+              thinkingMeta: { blocks: [flushed] },
+            },
+          ],
+        };
+      }
+    }
     const currentIndexes = toolCallDeltas.map((tc) => tc.index ?? 0);
 
     // Update pending calls first so we do not lose deltas that complete a
@@ -521,6 +597,21 @@ async function* streamCompletions(
     }
   }
 
+  const trailingThinking = flushPendingThinking(thinkingState);
+  if (trailingThinking) {
+    yield {
+      modelId,
+      messages: [
+        {
+          role: "model",
+          contents: [],
+          toolCalls: [],
+          thinkingMeta: { blocks: [trailingThinking] },
+        },
+      ],
+    };
+  }
+
   yield* flushPendingToolCalls(pendingToolCalls, modelId);
 
   if (usage) {
@@ -560,7 +651,10 @@ function* flushPendingToolCalls(
   }
 }
 
-function modelMessageFromDelta(delta: DeltaMessage): ModelMessage {
+function modelMessageFromDelta(
+  delta: DeltaMessage,
+  thinkingState: ThinkingStreamState,
+): ModelMessage {
   const message: ModelMessage = {
     role: "model",
     contents: [],
@@ -568,21 +662,80 @@ function modelMessageFromDelta(delta: DeltaMessage): ModelMessage {
   };
 
   if (typeof delta.content === "string" && delta.content) {
+    const flushed = flushPendingThinking(thinkingState);
+    if (flushed) {
+      message.thinkingMeta = { blocks: [flushed] };
+    }
     message.contents.push({ text: delta.content });
   } else if (Array.isArray(delta.content)) {
+    const blocks: MistralThinkingBlockMeta[] = [];
+
     for (const chunk of delta.content) {
-      if (typeof chunk === "object" && chunk !== null && "text" in chunk) {
-        message.contents.push({ text: (chunk as TextChunk).text });
+      if (isThinkChunk(chunk)) {
+        const thinkingText = thinkingTextFrom(chunk);
+        if (thinkingText) {
+          message.thinking = (message.thinking ?? "") + thinkingText;
+          thinkingState.pendingText += thinkingText;
+        }
+        const signature =
+          typeof chunk.signature === "string" && chunk.signature ? chunk.signature : undefined;
+        if (signature) {
+          thinkingState.seenSignature = true;
+          if (thinkingState.unsignedBlocks.length > 0) {
+            blocks.push(...thinkingState.unsignedBlocks);
+            thinkingState.unsignedBlocks = [];
+          }
+          blocks.push({
+            type: "thinking",
+            thinking: thinkingState.pendingText,
+            signature,
+          });
+          thinkingState.pendingText = "";
+        } else if (chunk.closed) {
+          const flushed = flushPendingThinking(thinkingState);
+          if (flushed) {
+            blocks.push(flushed);
+          }
+        }
+      } else if (isTextChunk(chunk) && chunk.text) {
+        const flushed = flushPendingThinking(thinkingState);
+        if (flushed) {
+          blocks.push(flushed);
+        }
+        message.contents.push({ text: chunk.text });
       }
+    }
+
+    if (blocks.length > 0) {
+      message.thinkingMeta = { blocks };
     }
   }
 
   return message;
 }
 
+function flushPendingThinking(state: ThinkingStreamState): MistralThinkingBlockMeta | undefined {
+  if (!state.pendingText) {
+    return undefined;
+  }
+  const block: MistralThinkingBlockMeta = {
+    type: "thinking",
+    thinking: state.pendingText,
+  };
+  state.pendingText = "";
+  if (state.seenSignature) {
+    return block;
+  }
+  state.unsignedBlocks.push(block);
+  return undefined;
+}
+
 function isPopulatedModelMessage(message: ModelMessage): boolean {
   return (
-    message.contents.length > 0 || message.toolCalls.length > 0 || message.thinking !== undefined
+    message.contents.length > 0 ||
+    message.toolCalls.length > 0 ||
+    message.thinking !== undefined ||
+    message.thinkingMeta !== undefined
   );
 }
 
@@ -697,4 +850,83 @@ function toolOutputString(result: ToolResultContent["toolResult"]["result"]): st
 interface TextChunk {
   type?: string;
   text: string;
+}
+
+function isTextChunk(chunk: unknown): chunk is TextChunk {
+  return (
+    typeof chunk === "object" &&
+    chunk !== null &&
+    "text" in chunk &&
+    typeof (chunk as Record<string, unknown>).text === "string"
+  );
+}
+
+function isThinkChunk(chunk: unknown): chunk is ThinkChunk & { type: "thinking" } {
+  if (typeof chunk !== "object" || chunk === null) return false;
+  const candidate = chunk as Record<string, unknown>;
+  return candidate.type === "thinking" && Array.isArray(candidate.thinking);
+}
+
+function thinkingTextFrom(chunk: ThinkChunk): string {
+  let text = "";
+  for (const part of chunk.thinking) {
+    if (isTextChunk(part) && part.text) {
+      text += part.text;
+    }
+  }
+  return text;
+}
+
+function isMistralThinkingBlockMeta(block: unknown): block is MistralThinkingBlockMeta {
+  if (typeof block !== "object" || block === null) return false;
+  const candidate = block as Record<string, unknown>;
+  return (
+    candidate.type === "thinking" &&
+    typeof candidate.thinking === "string" &&
+    (candidate.signature === undefined || typeof candidate.signature === "string")
+  );
+}
+
+function mistralThinkingChunksFrom(message: ModelMessage): (ThinkChunk & { type: "thinking" })[] {
+  const blocks = message.thinkingMeta?.blocks;
+  if (Array.isArray(blocks)) {
+    const chunks: (ThinkChunk & { type: "thinking" })[] = [];
+    for (const block of blocks) {
+      if (!isMistralThinkingBlockMeta(block)) continue;
+      if (!block.thinking && !block.signature) continue;
+      const chunk: ThinkChunk & { type: "thinking" } = {
+        type: "thinking",
+        thinking: block.thinking ? [{ type: "text", text: block.thinking }] : [],
+      };
+      if (block.signature) {
+        chunk.signature = block.signature;
+      }
+      chunks.push(chunk);
+    }
+    if (chunks.length > 0) {
+      return chunks;
+    }
+  }
+
+  const signature =
+    typeof message.thinkingMeta?.signature === "string" && message.thinkingMeta.signature
+      ? message.thinkingMeta.signature
+      : undefined;
+
+  if (message.thinking) {
+    const chunk: ThinkChunk & { type: "thinking" } = {
+      type: "thinking",
+      thinking: [{ type: "text", text: message.thinking }],
+    };
+    if (signature) {
+      chunk.signature = signature;
+    }
+    return [chunk];
+  }
+
+  if (signature) {
+    return [{ type: "thinking", thinking: [], signature }];
+  }
+
+  return [];
 }
