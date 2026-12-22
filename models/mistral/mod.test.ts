@@ -533,6 +533,19 @@ test("mistralMessagesFrom replays thinking with signature metadata", () => {
   ]);
 });
 
+test("mistralMessagesFrom leaves out thinking another provider signed", () => {
+  const msg: Message = {
+    role: "model",
+    contents: [{ text: "Hello" }],
+    toolCalls: [],
+    thinkingMeta: {
+      blocks: [{ type: "thinking", thinking: "Hm", signature: "sig", provider: "anthropic" }],
+    },
+  };
+  expect(JSON.stringify(mistralMessagesFrom([msg]))).not.toContain("sig");
+  expect(JSON.stringify(mistralMessagesFrom([msg]))).toContain("Hello");
+});
+
 test("mistralMessagesFrom replays ordered thinkingMeta.blocks", () => {
   const msg: Message = {
     role: "model",
