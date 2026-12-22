@@ -883,7 +883,9 @@ function isMistralThinkingBlockMeta(block: unknown): block is MistralThinkingBlo
   return (
     candidate.type === "thinking" &&
     typeof candidate.thinking === "string" &&
-    (candidate.signature === undefined || typeof candidate.signature === "string")
+    (candidate.signature === undefined || typeof candidate.signature === "string") &&
+    // Another provider's (e.g. Claude's) signatures are refused.
+    candidate.provider === undefined
   );
 }
 

@@ -6,6 +6,7 @@ import {
   anthropic,
   anthropicMessagesFrom,
   AnthropicModel,
+  type AnthropicModelOptions,
   anthropicToolsFrom,
   mergeAnthropicModelMessages,
 } from "./mod.ts";
@@ -559,10 +560,45 @@ test("anthropicMessagesFrom drops tool messages without results", () => {
   expect(anthropicMessagesFrom([msg])).toStrictEqual([]);
 });
 
-function messagesResponse(body: Record<string, unknown>): Response {
-  return new Response(JSON.stringify(body), {
+/** `message` as the API streams it, each block in one delta. */
+function messagesResponse(message: any): Response {
+  const events: any[] = [
+    { type: "message_start", message: { ...message, content: [], stop_reason: null } },
+  ];
+  for (const [index, block] of message.content.entries()) {
+    const deltas: any[] = [];
+    let start = block;
+    if (block.type === "text") {
+      start = { type: "text", text: "" };
+      deltas.push({ type: "text_delta", text: block.text });
+    } else if (block.type === "thinking") {
+      start = { type: "thinking", thinking: "", signature: "" };
+      deltas.push(
+        { type: "thinking_delta", thinking: block.thinking },
+        { type: "signature_delta", signature: block.signature },
+      );
+    } else if (block.type === "tool_use") {
+      start = { ...block, input: {} };
+      deltas.push({ type: "input_json_delta", partial_json: JSON.stringify(block.input) });
+    }
+    events.push(
+      { type: "content_block_start", index, content_block: start },
+      ...deltas.map((delta) => ({ type: "content_block_delta", index, delta })),
+      { type: "content_block_stop", index },
+    );
+  }
+  events.push(
+    {
+      type: "message_delta",
+      delta: { stop_reason: message.stop_reason, stop_sequence: null },
+      usage: { output_tokens: message.usage.output_tokens },
+    },
+    { type: "message_stop" },
+  );
+  const sse = events.map((each) => `event: ${each.type}\ndata: ${JSON.stringify(each)}\n\n`);
+  return new Response(sse.join(""), {
     status: 200,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "text/event-stream" },
   });
 }
 
@@ -599,7 +635,8 @@ test("AnthropicModel.generate calls the API and returns mapped result", async ()
   });
 
   expect(requestBody.model).toStrictEqual("claude-opus-4-8");
-  expect(requestBody.max_tokens).toStrictEqual(16000);
+  expect(requestBody.max_tokens).toStrictEqual(64000);
+  expect(requestBody.stream).toBe(true);
   expect(requestBody.system).toStrictEqual("Be helpful.");
   expect(requestBody.messages).toStrictEqual([{ role: "user", content: "Hi" }]);
   expect(result.modelId).toStrictEqual("claude-opus-4-8");
@@ -660,7 +697,9 @@ test("AnthropicModel.generate maps tool_use and thinking blocks", async () => {
       toolCalls: [toolCall],
       thinking: "Pondering...",
       thinkingMeta: {
-        blocks: [{ type: "thinking", thinking: "Pondering...", signature: "sig-1" }],
+        blocks: [
+          { type: "thinking", thinking: "Pondering...", signature: "sig-1", provider: "anthropic" },
+        ],
       },
     },
   ]);
@@ -702,9 +741,9 @@ test("AnthropicModel.generate keeps interleaved thinking blocks separate", async
       thinking: "Step one.Step two.",
       thinkingMeta: {
         blocks: [
-          { type: "thinking", thinking: "Step one.", signature: "sig-1" },
-          { type: "redacted_thinking", data: "blob" },
-          { type: "thinking", thinking: "Step two.", signature: "sig-2" },
+          { type: "thinking", thinking: "Step one.", signature: "sig-1", provider: "anthropic" },
+          { type: "redacted_thinking", data: "blob", provider: "anthropic" },
+          { type: "thinking", thinking: "Step two.", signature: "sig-2", provider: "anthropic" },
         ],
       },
     },
@@ -845,7 +884,9 @@ test("AnthropicModel.stream emits replayable thinking blocks", async () => {
       contents: [],
       toolCalls: [],
       thinkingMeta: {
-        blocks: [{ type: "thinking", thinking: "Pondering...", signature: "sig-1" }],
+        blocks: [
+          { type: "thinking", thinking: "Pondering...", signature: "sig-1", provider: "anthropic" },
+        ],
       },
     },
     {
@@ -853,7 +894,7 @@ test("AnthropicModel.stream emits replayable thinking blocks", async () => {
       contents: [],
       toolCalls: [],
       thinkingMeta: {
-        blocks: [{ type: "redacted_thinking", data: "blob" }],
+        blocks: [{ type: "redacted_thinking", data: "blob", provider: "anthropic" }],
       },
     },
     { role: "model", contents: [{ text: "Hel" }], toolCalls: [] },
@@ -869,8 +910,8 @@ test("AnthropicModel.stream emits replayable thinking blocks", async () => {
     thinking: "Pondering...",
     thinkingMeta: {
       blocks: [
-        { type: "thinking", thinking: "Pondering...", signature: "sig-1" },
-        { type: "redacted_thinking", data: "blob" },
+        { type: "thinking", thinking: "Pondering...", signature: "sig-1", provider: "anthropic" },
+        { type: "redacted_thinking", data: "blob", provider: "anthropic" },
       ],
     },
   });
@@ -993,4 +1034,157 @@ test("mergeAnthropicModelMessages returns undefined for empty input", () => {
 
 test("anthropic factory returns AnthropicModel instance", () => {
   expect(anthropic({ apiKey: "test-key" })).toBeInstanceOf(AnthropicModel);
+});
+
+/** A model whose API always answers with `content`, and the requests it got. */
+function recordedModel(
+  options: AnthropicModelOptions = {},
+  content: unknown[] = [{ type: "text", text: "Ok" }],
+  stop_reason = "end_turn",
+) {
+  const requests: { headers: Headers; body: any }[] = [];
+  const model = anthropic({
+    apiKey: "test-key",
+    ...options,
+    fetch: (_input, init) => {
+      requests.push({
+        headers: new Headers(init?.headers as HeadersInit),
+        body: JSON.parse(init?.body as string),
+      });
+      return Promise.resolve(
+        messagesResponse({
+          content,
+          stop_reason,
+          usage: {
+            input_tokens: 5,
+            cache_read_input_tokens: 5000,
+            cache_creation_input_tokens: 95,
+            output_tokens: 7,
+          },
+        }),
+      );
+    },
+  });
+  return { model, requests };
+}
+
+const hi: Message[] = [{ role: "user", contents: "Hi" }];
+const BINDING_BETA = "thinking-binding-controls-2026-08-01";
+
+test("AnthropicModel counts cached tokens as input", async () => {
+  const { usage } = await recordedModel().model.generate({
+    modelId: "claude-opus-4-8",
+    messages: hi,
+  });
+  expect(usage).toStrictEqual({
+    inputTokens: 5100,
+    outputTokens: 7,
+    cacheReadInputTokens: 5000,
+    cacheWriteInputTokens: 95,
+    totalTokens: 5107,
+  });
+});
+
+test("AnthropicModel sends no caching, beta or thinking unless asked to", async () => {
+  const { model, requests } = recordedModel();
+  await model.generate({ modelId: "claude-opus-4-8", messages: hi });
+  const [{ headers, body }] = requests;
+  expect(headers.get("anthropic-beta")).toBeNull();
+  expect(Object.keys(body).sort()).toStrictEqual(["max_tokens", "messages", "model", "stream"]);
+});
+
+test("AnthropicModel promptCaching caches the request", async () => {
+  const { model, requests } = recordedModel({ promptCaching: true });
+  await model.generate({ modelId: "claude-opus-4-8", messages: hi });
+  expect(requests[0].body.cache_control).toStrictEqual({ type: "ephemeral" });
+});
+
+test("AnthropicModel historyEdits says what happens to thinking before an edit", async () => {
+  const { model, requests } = recordedModel({
+    historyEdits: "drop-thinking",
+    defaultHeaders: { "anthropic-beta": "other-beta" },
+  });
+  await model.generate({ modelId: "claude-opus-5-6", messages: hi });
+  await model.generate({
+    modelId: "claude-opus-5-6",
+    messages: hi,
+    options: { thinking: { type: "adaptive", display: "summarized" } },
+  });
+  await model.generate({
+    modelId: "claude-opus-4-8",
+    messages: hi,
+    options: { thinking: { type: "disabled" } },
+  });
+  const block_binding = { prefix_mismatch_behavior: "drop_block" };
+  expect(requests.map(({ body }) => body.thinking)).toStrictEqual([
+    { type: "adaptive", block_binding },
+    { type: "adaptive", display: "summarized", block_binding },
+    { type: "disabled" },
+  ]);
+  // Next to the betas the client was given.
+  expect(requests[0].headers.get("anthropic-beta")).toBe(`other-beta,${BINDING_BETA}`);
+
+  const strict = recordedModel({ historyEdits: "error" });
+  await strict.model.generate({ modelId: "claude-opus-5-6", messages: hi });
+  expect(strict.requests[0].body.thinking.block_binding).toStrictEqual({
+    prefix_mismatch_behavior: "error",
+  });
+});
+
+test("AnthropicModel historyEdits leaves models without adaptive thinking alone", async () => {
+  const { model, requests } = recordedModel({ historyEdits: "drop-thinking" });
+  const old = ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-3-7-sonnet-latest"];
+  const current = ["claude-opus-4-6", "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5"];
+  for (const modelId of [...old, ...current]) await model.generate({ modelId, messages: hi });
+  expect(requests.map(({ body }) => body.thinking?.type)).toStrictEqual([
+    ...old.map(() => undefined),
+    ...current.map(() => "adaptive"),
+  ]);
+});
+
+test("AnthropicModel toolChoice is sent along with tools only", async () => {
+  const { model, requests } = recordedModel();
+  const lookup = tool({
+    name: "lookup",
+    description: "Looks up",
+    input: object({ query: string() }),
+    fn: () => "result",
+  });
+  const options = { toolChoice: { type: "none" as const } };
+  await model.generate({ modelId: "claude-opus-4-8", messages: hi, tools: [lookup], options });
+  await model.generate({ modelId: "claude-opus-4-8", messages: hi, options });
+  expect(requests[0].body.tool_choice).toStrictEqual({ type: "none" });
+  expect(requests[0].body.tools.length).toBe(1);
+  expect(requests[1].body).not.toHaveProperty("tool_choice");
+});
+
+test("AnthropicModel throws when only thinking came back before a refusal", async () => {
+  const { model } = recordedModel(
+    {},
+    [{ type: "thinking", thinking: "", signature: "sig" }],
+    "refusal",
+  );
+  await expect(model.generate({ modelId: "claude-opus-5-6", messages: hi })).rejects.toThrow(
+    "stop reason: refusal",
+  );
+});
+
+test("anthropicMessagesFrom drops blank texts and other providers' thinking", () => {
+  const block = { type: "thinking", thinking: "Hm", signature: "sig" };
+  const reply = (blocks: unknown[], text: string): Message => ({
+    role: "model",
+    contents: [{ text }],
+    toolCalls: [],
+    thinkingMeta: { blocks },
+  });
+  expect(
+    anthropicMessagesFrom([
+      reply([{ ...block, provider: "other" }], "Hello"),
+      reply([{ ...block, provider: "anthropic" }], "Hello"),
+      reply([], " "),
+    ]),
+  ).toStrictEqual([
+    { role: "assistant", content: [{ type: "text", text: "Hello" }] },
+    { role: "assistant", content: [block, { type: "text", text: "Hello" }] },
+  ]);
 });

@@ -169,6 +169,32 @@ adapter round-trips `reasoning_content` in assistant messages so that prior
 thinking state carries across tool-call iterations — sending incomplete or
 missing thinking blocks degrades model performance and cache hit rates.
 
+### Claude in long conversations
+
+Agents and chats send their whole history with every call, and may compact it
+along the way. Two options of the Anthropic adapter are meant for that; they
+apply to every call of the model, also the ones an agent makes:
+
+```typescript
+import { anthropic } from "@huuma/ai/models/anthropic";
+
+const model = anthropic({
+  apiKey: process.env.ANTHROPIC_API_KEY,
+  // Reuses the unchanged start of the conversation from Anthropic's prompt cache.
+  promptCaching: true,
+  // Leaves out Claude's earlier thinking when the history before it changed
+  // (newer models reject it otherwise).
+  historyEdits: "drop-thinking",
+});
+```
+
+To have Claude answer without calling tools, pass
+`options: { toolChoice: { type: "none" } }` and keep `tools`: leaving them out
+would invalidate the cache and Claude's earlier thinking.
+
+`usage.inputTokens` is the whole prompt, cached tokens included; the cached part
+is also in `cacheReadInputTokens` and `cacheWriteInputTokens`.
+
 An agent can delegate tasks to another agent through the `subagent` tool. The
 sub-agent runs its own loop and only its final answer reaches the parent:
 

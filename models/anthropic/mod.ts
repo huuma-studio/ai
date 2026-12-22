@@ -12,6 +12,13 @@
  * });
  * ```
  *
+ * Agents and long chats, which send a growing (and sometimes compacted)
+ * history with every call:
+ *
+ * ```typescript
+ * const model = anthropic({ promptCaching: true, historyEdits: "drop-thinking" });
+ * ```
+ *
  * @module
  */
 import Anthropic, { type ClientOptions } from "@anthropic-ai/sdk";
@@ -50,11 +57,36 @@ export type ClaudeModels =
   | Claude_Haiku_4_5
   | (string & {});
 
-// Defaults follow Anthropic's guidance: non-streaming requests above ~16K
-// output tokens risk SDK HTTP timeouts, while streaming requests can give
-// the model more room.
-const DEFAULT_GENERATE_MAX_TOKENS = 16000;
-const DEFAULT_STREAM_MAX_TOKENS = 64000;
+// Every request is streamed, so long outputs don't risk HTTP timeouts.
+const DEFAULT_MAX_TOKENS = 64000;
+
+/** Allows `thinking.block_binding`, see {@link AnthropicModelOptions.historyEdits}. */
+const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
+
+/** Client options of the Anthropic SDK, plus defaults for every call of the model. */
+export interface AnthropicModelOptions extends ClientOptions {
+  /**
+   * Caches each request's prompt up to its last block, so the next call
+   * that continues the conversation reads it at a fraction of the price
+   * (writing to the cache costs a little more than not caching). Off by
+   * default.
+   */
+  promptCaching?: boolean;
+  /**
+   * What happens to Claude's earlier thinking when the conversation before
+   * it was edited, e.g. compacted. Claude signs its thinking for the exact
+   * system prompt, tools and messages before it.
+   *
+   * - `"error"`: newer models reject the request.
+   * - `"drop-thinking"`: the API leaves out the thinking that no longer
+   *   fits. Requests use adaptive thinking unless `thinking` says
+   *   otherwise; it has no effect on models before Claude 4.6, or with a
+   *   thinking type other than `"adaptive"`.
+   *
+   * Unset, the API's own default for the model applies.
+   */
+  historyEdits?: "error" | "drop-thinking";
+}
 
 /**
  * Options passed to {@link AnthropicModel.generate} and
@@ -76,12 +108,17 @@ export interface AnthropicGenerateOptions {
   /** Additional Anthropic message options. */
   options?: {
     /**
-     * Maximum output tokens. Defaults to 16000 for `generate` and 64000 for
-     * `stream`.
+     * Maximum output tokens. Defaults to 64000.
      */
     maxTokens?: number;
     /** Thinking configuration, e.g. `{ type: "adaptive" }`. */
     thinking?: Anthropic.ThinkingConfigParam;
+    /**
+     * How Claude may use `tools`. `{ type: "none" }` makes it answer without
+     * them and, unlike leaving `tools` out, keeps the prompt cache and
+     * earlier thinking valid.
+     */
+    toolChoice?: Anthropic.ToolChoice;
   };
 
   /**
@@ -117,10 +154,14 @@ export interface AnthropicGenerateOptions {
  * that contained several blocks (interleaved thinking between tool calls)
  * requires keeping every block's text paired with its own signature and in
  * its original order relative to redacted blocks.
+ *
+ * `provider` tells Claude's blocks from other providers' in a conversation
+ * that switches between them: signatures only work where they were made.
+ * Blocks without it are taken for Claude's.
  */
 export type AnthropicThinkingBlockMeta =
-  | { type: "thinking"; thinking: string; signature: string }
-  | { type: "redacted_thinking"; data: string };
+  | { type: "thinking"; thinking: string; signature: string; provider?: "anthropic" }
+  | { type: "redacted_thinking"; data: string; provider?: "anthropic" };
 
 /**
  * Wrapper around the official Anthropic SDK providing a unified
@@ -128,56 +169,46 @@ export type AnthropicThinkingBlockMeta =
  */
 export class AnthropicModel implements BaseModel<ClaudeModels> {
   #client: Anthropic;
+  #promptCaching: boolean;
+  #historyEdits: AnthropicModelOptions["historyEdits"];
+  #headers: Record<string, string> | undefined;
 
   /**
    * Create a new Anthropic model adapter.
    *
-   * @param options Optional Anthropic client configuration.
+   * @param options Optional Anthropic client configuration and call defaults.
    */
-  constructor(options: ClientOptions = {}) {
+  constructor({ promptCaching = false, historyEdits, ...options }: AnthropicModelOptions = {}) {
     this.#client = new Anthropic(options);
+    this.#promptCaching = promptCaching;
+    this.#historyEdits = historyEdits;
+    if (historyEdits) {
+      // A request's header replaces the client's: keep the betas set there.
+      const betas = new Headers(options.defaultHeaders as HeadersInit).get("anthropic-beta");
+      this.#headers = {
+        "anthropic-beta": betas ? `${betas},${THINKING_BINDING_BETA}` : THINKING_BINDING_BETA,
+      };
+    }
   }
 
   /**
-   * Sends a single non-streaming message request.
+   * Sends a message request and resolves with the complete answer.
+   *
+   * The request is streamed under the hood, so long answers don't run into
+   * HTTP timeouts.
    *
    * @param options Generation options including model ID, messages, and optional tools.
    * @returns A normalized {@link ModelResult}.
    */
-  async generate({
-    modelId,
-    messages,
-    tools,
-    system,
-    options,
-    signal,
-    timeout,
-  }: AnthropicGenerateOptions): Promise<ModelResult<ClaudeModels>> {
-    const deadline = deadlineFrom({ signal, timeout });
-    try {
-      const response = await this.#client.messages.create(
-        {
-          model: modelId,
-          max_tokens: options?.maxTokens ?? DEFAULT_GENERATE_MAX_TOKENS,
-          thinking: options?.thinking,
-          system,
-          tools: tools?.length ? anthropicToolsFrom(tools) : undefined,
-          messages: anthropicMessagesFrom(messages),
-          stream: false,
-        },
-        { signal: deadline.signal },
-      );
-
-      return modelResultFrom(
-        modelId,
-        modelMessagesFrom(response),
-        anthropicUsageFrom(response.usage),
-      );
-    } catch (error) {
-      throw deadline.errorFrom(error);
-    } finally {
-      deadline.clear();
+  async generate(options: AnthropicGenerateOptions): Promise<ModelResult<ClaudeModels>> {
+    const messages: Message[] = [];
+    let usage: ModelUsage | undefined;
+    for await (const chunk of await this.stream(options)) {
+      messages.push(...chunk.messages);
+      usage = chunk.usage ?? usage;
     }
+    const message = mergeAnthropicModelMessages(messages);
+    return modelResultFrom(options.modelId, message ? [message] : [], usage);
   }
 
   /**
@@ -209,14 +240,16 @@ export class AnthropicModel implements BaseModel<ClaudeModels> {
       const stream = await this.#client.messages.create(
         {
           model: modelId,
-          max_tokens: options?.maxTokens ?? DEFAULT_STREAM_MAX_TOKENS,
-          thinking: options?.thinking,
+          max_tokens: options?.maxTokens ?? DEFAULT_MAX_TOKENS,
+          thinking: this.#thinkingFrom(modelId, options?.thinking),
           system,
           tools: tools?.length ? anthropicToolsFrom(tools) : undefined,
+          tool_choice: tools?.length ? options?.toolChoice : undefined,
+          cache_control: this.#promptCaching ? { type: "ephemeral" } : undefined,
           messages: anthropicMessagesFrom(messages),
           stream: true,
         },
-        { signal: deadline.signal },
+        { signal: deadline.signal, headers: this.#headers },
       );
 
       return deadline.guard(streamMessages(stream, modelId));
@@ -225,15 +258,38 @@ export class AnthropicModel implements BaseModel<ClaudeModels> {
       throw deadline.errorFrom(error);
     }
   }
+
+  /** The call's thinking configuration, with the model's `historyEdits`. */
+  #thinkingFrom(
+    modelId: string,
+    thinking: Anthropic.ThinkingConfigParam | undefined,
+  ): Anthropic.ThinkingConfigParam | undefined {
+    if (!this.#historyEdits || !knowsAdaptiveThinking(modelId)) return thinking;
+    if (thinking && thinking.type !== "adaptive") return thinking;
+    const config: Anthropic.Beta.BetaThinkingConfigAdaptive = {
+      ...thinking,
+      type: "adaptive",
+      block_binding: {
+        prefix_mismatch_behavior: this.#historyEdits === "error" ? "error" : "drop_block",
+      },
+    };
+    // The SDK types `block_binding` only in its beta namespace.
+    return config as Anthropic.ThinkingConfigParam;
+  }
 }
 
 /** Create an Anthropic Claude model adapter.
  *
- * @param options Anthropic API key and other client options.
+ * @param options Anthropic API key, other client options, and call defaults.
  * @returns An {@link AnthropicModel} instance.
  */
-export function anthropic(options: ClientOptions = {}): AnthropicModel {
+export function anthropic(options: AnthropicModelOptions = {}): AnthropicModel {
   return new AnthropicModel(options);
+}
+
+/** Whether the model takes `thinking: { type: "adaptive" }`: Claude 4.6 and later. */
+function knowsAdaptiveThinking(modelId: string): boolean {
+  return !/^claude-(\d|(opus|sonnet|haiku)-4(-[0-5])?(-\d{8})?$)/.test(modelId);
 }
 
 function modelResultFrom<T extends ClaudeModels>(
@@ -255,10 +311,11 @@ interface AnthropicUsageLike {
 /**
  * Maps Anthropic usage to the normalized {@link ModelUsage}.
  *
- * Anthropic's `input_tokens` excludes cache reads and writes, so the total
- * is derived as the sum of all reported fields. Merging an existing usage
- * (from `message_start`) with delta usage (from `message_delta`) keeps the
- * latest value per field because Anthropic reports cumulative counts.
+ * Anthropic's `input_tokens` excludes cache reads and writes. They're added,
+ * so `inputTokens` is the size of the whole prompt, as with the other
+ * adapters. Merging an existing usage (from `message_start`) with delta
+ * usage (from `message_delta`) keeps the latest value per field because
+ * Anthropic reports cumulative counts.
  */
 function anthropicUsageFrom(
   usage: AnthropicUsageLike | null | undefined,
@@ -269,8 +326,13 @@ function anthropicUsageFrom(
   }
 
   const result: ModelUsage = { ...base };
+  // What `base` counted as uncached input.
+  let uncached =
+    base?.inputTokens === undefined
+      ? undefined
+      : base.inputTokens - (base.cacheReadInputTokens ?? 0) - (base.cacheWriteInputTokens ?? 0);
   if (typeof usage.input_tokens === "number") {
-    result.inputTokens = usage.input_tokens;
+    uncached = usage.input_tokens;
   }
   if (typeof usage.output_tokens === "number") {
     result.outputTokens = usage.output_tokens;
@@ -281,16 +343,16 @@ function anthropicUsageFrom(
   if (typeof usage.cache_creation_input_tokens === "number") {
     result.cacheWriteInputTokens = usage.cache_creation_input_tokens;
   }
+  if (uncached !== undefined) {
+    result.inputTokens =
+      uncached + (result.cacheReadInputTokens ?? 0) + (result.cacheWriteInputTokens ?? 0);
+  }
 
   if (Object.keys(result).length === 0) {
     return base;
   }
 
-  result.totalTokens =
-    (result.inputTokens ?? 0) +
-    (result.outputTokens ?? 0) +
-    (result.cacheReadInputTokens ?? 0) +
-    (result.cacheWriteInputTokens ?? 0);
+  result.totalTokens = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
   return result;
 }
 
@@ -363,7 +425,8 @@ function assistantContentFrom(message: ModelMessage): Anthropic.ContentBlockPara
 
   for (const part of message.contents) {
     if ("text" in part) {
-      content.push({ type: "text", text: part.text });
+      // Anthropic rejects blank text blocks.
+      if (part.text.trim()) content.push({ type: "text", text: part.text });
     } else if ("toolCall" in part) {
       const { id, name, props } = part.toolCall;
       content.push({ type: "tool_use", id, name, input: props });
@@ -379,8 +442,8 @@ function assistantContentFrom(message: ModelMessage): Anthropic.ContentBlockPara
  * Prefers the ordered block list captured by {@link modelMessagesFrom}, which
  * keeps each signature attached to the exact text it signs. Falls back to the
  * single-block `thinking`/`signature` shape produced by stream chunks or
- * hand-written history; a thinking block without a signature is dropped
- * because Anthropic rejects it.
+ * hand-written history; a thinking block without a signature, or marked as
+ * another provider's, is dropped because Anthropic rejects it.
  */
 function thinkingContentFrom(message: ModelMessage): Anthropic.ContentBlockParam[] {
   const content: Anthropic.ContentBlockParam[] = [];
@@ -430,7 +493,8 @@ function isThinkingBlockMeta(
   return (
     candidate.type === "thinking" &&
     typeof candidate.thinking === "string" &&
-    typeof candidate.signature === "string"
+    typeof candidate.signature === "string" &&
+    isClaudes(candidate)
   );
 }
 
@@ -439,69 +503,15 @@ function isRedactedThinkingBlockMeta(
 ): block is Extract<AnthropicThinkingBlockMeta, { type: "redacted_thinking" }> {
   if (typeof block !== "object" || block === null) return false;
   const candidate = block as Record<string, unknown>;
-  return candidate.type === "redacted_thinking" && typeof candidate.data === "string";
+  return (
+    candidate.type === "redacted_thinking" &&
+    typeof candidate.data === "string" &&
+    isClaudes(candidate)
+  );
 }
 
-/** Convert an Anthropic response into model messages.
- *
- * Throws when the response carries no usable content for a reason other
- * than a normal stop, so refusals and truncated responses fail loudly
- * instead of resolving empty.
- */
-function modelMessagesFrom(response: Anthropic.Message): ModelMessage[] {
-  const message: ModelMessage = {
-    role: "model",
-    contents: [],
-    toolCalls: [],
-  };
-  const thinkingBlocks: AnthropicThinkingBlockMeta[] = [];
-
-  for (const block of response.content) {
-    if (block.type === "text") {
-      message.contents.push({ text: block.text });
-    } else if (block.type === "thinking") {
-      if (block.thinking) {
-        message.thinking = (message.thinking ?? "") + block.thinking;
-      }
-      // Each block is kept with its own signature: signatures sign the exact
-      // block text, so blocks cannot be merged for replay.
-      if (block.signature) {
-        thinkingBlocks.push({
-          type: "thinking",
-          thinking: block.thinking,
-          signature: block.signature,
-        });
-      }
-    } else if (block.type === "redacted_thinking") {
-      thinkingBlocks.push({ type: "redacted_thinking", data: block.data });
-    } else if (block.type === "tool_use") {
-      const toolCall: ToolCallContent["toolCall"] = {
-        id: block.id,
-        name: block.name,
-        props: (block.input ?? {}) as JSONSchema,
-      };
-      message.toolCalls.push(toolCall);
-      message.contents.push({ toolCall });
-    }
-  }
-
-  if (thinkingBlocks.length) {
-    message.thinkingMeta = { blocks: thinkingBlocks };
-  }
-
-  if (
-    message.contents.length === 0 &&
-    message.toolCalls.length === 0 &&
-    message.thinking === undefined &&
-    !message.thinkingMeta
-  ) {
-    if (response.stop_reason && response.stop_reason !== "end_turn") {
-      throw new Error(`Claude returned no content (stop reason: ${response.stop_reason})`);
-    }
-    return [];
-  }
-
-  return [message];
+function isClaudes({ provider }: Record<string, unknown>): boolean {
+  return provider === undefined || provider === "anthropic";
 }
 
 interface PendingToolCall {
@@ -524,16 +534,16 @@ interface StreamState {
 
 /** Stream the response as incremental model results.
  *
- * Mirrors the `generate` error behavior: a stream that ends without usable
- * content for a reason other than a normal stop (e.g. a refusal) throws
- * instead of completing empty.
+ * A stream that ends without text or tool calls for a reason other than a
+ * normal stop (e.g. a refusal, or `max_tokens` reached while thinking)
+ * throws instead of completing empty.
  */
 async function* streamMessages(
   stream: AsyncIterable<Anthropic.RawMessageStreamEvent>,
   modelId: ClaudeModels,
 ) {
   const state: StreamState = { toolCalls: {}, thinking: {}, redacted: {} };
-  let yielded = false;
+  let answered = false;
   let stopReason: Anthropic.StopReason | null = null;
   let usage: ModelUsage | undefined;
 
@@ -551,12 +561,12 @@ async function* streamMessages(
 
     const message = deltaMessageFrom(event, state);
     if (message) {
-      yielded = true;
+      answered ||= message.contents.length > 0;
       yield modelResultFrom(modelId, [message]);
     }
   }
 
-  if (!yielded && stopReason && stopReason !== "end_turn") {
+  if (!answered && stopReason && stopReason !== "end_turn") {
     throw new Error(`Claude returned no content (stop reason: ${stopReason})`);
   }
 
@@ -664,6 +674,7 @@ function completedBlockFrom(index: number, state: StreamState): ModelMessage | u
       type: "thinking",
       thinking: pendingThinking.thinking,
       signature: pendingThinking.signature,
+      provider: "anthropic",
     };
     return {
       role: "model",
@@ -680,6 +691,7 @@ function completedBlockFrom(index: number, state: StreamState): ModelMessage | u
     const block: AnthropicThinkingBlockMeta = {
       type: "redacted_thinking",
       data: redacted,
+      provider: "anthropic",
     };
     return {
       role: "model",
