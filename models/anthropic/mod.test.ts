@@ -1093,6 +1093,13 @@ test("AnthropicModel sends no caching, beta or thinking unless asked to", async 
   expect(Object.keys(body).sort()).toStrictEqual(["max_tokens", "messages", "model", "stream"]);
 });
 
+test("AnthropicModel maxTokens applies to calls without their own", async () => {
+  const { model, requests } = recordedModel({ maxTokens: 8000 });
+  await model.generate({ modelId: "claude-opus-4-8", messages: hi });
+  await model.generate({ modelId: "claude-opus-4-8", messages: hi, options: { maxTokens: 100 } });
+  expect(requests.map(({ body }) => body.max_tokens)).toStrictEqual([8000, 100]);
+});
+
 test("AnthropicModel promptCaching caches the request", async () => {
   const { model, requests } = recordedModel({ promptCaching: true });
   await model.generate({ modelId: "claude-opus-4-8", messages: hi });

@@ -57,7 +57,8 @@ export type ClaudeModels =
   | Claude_Haiku_4_5
   | (string & {});
 
-// Every request is streamed, so long outputs don't risk HTTP timeouts.
+// Every request is streamed, so long outputs don't risk HTTP timeouts. No model
+// Anthropic still serves has a lower limit (Haiku 4.5 and Opus 4.5 have this one).
 const DEFAULT_MAX_TOKENS = 64000;
 
 /** Allows `thinking.block_binding`, see {@link AnthropicModelOptions.historyEdits}. */
@@ -65,6 +66,12 @@ const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
 
 /** Client options of the Anthropic SDK, plus defaults for every call of the model. */
 export interface AnthropicModelOptions extends ClientOptions {
+  /**
+   * Maximum output tokens of calls that don't set `options.maxTokens`, like
+   * an agent's. Defaults to 64000. The API rejects more than the model
+   * allows: lower it for models with a smaller limit.
+   */
+  maxTokens?: number;
   /**
    * Caches each request's prompt up to its last block, so the next call
    * that continues the conversation reads it at a fraction of the price
@@ -108,7 +115,7 @@ export interface AnthropicGenerateOptions {
   /** Additional Anthropic message options. */
   options?: {
     /**
-     * Maximum output tokens. Defaults to 64000.
+     * Maximum output tokens. Defaults to {@link AnthropicModelOptions.maxTokens}.
      */
     maxTokens?: number;
     /** Thinking configuration, e.g. `{ type: "adaptive" }`. */
@@ -169,6 +176,7 @@ export type AnthropicThinkingBlockMeta =
  */
 export class AnthropicModel implements BaseModel<ClaudeModels> {
   #client: Anthropic;
+  #maxTokens: number;
   #promptCaching: boolean;
   #historyEdits: AnthropicModelOptions["historyEdits"];
   #headers: Record<string, string> | undefined;
@@ -178,8 +186,14 @@ export class AnthropicModel implements BaseModel<ClaudeModels> {
    *
    * @param options Optional Anthropic client configuration and call defaults.
    */
-  constructor({ promptCaching = false, historyEdits, ...options }: AnthropicModelOptions = {}) {
+  constructor({
+    maxTokens = DEFAULT_MAX_TOKENS,
+    promptCaching = false,
+    historyEdits,
+    ...options
+  }: AnthropicModelOptions = {}) {
     this.#client = new Anthropic(options);
+    this.#maxTokens = maxTokens;
     this.#promptCaching = promptCaching;
     this.#historyEdits = historyEdits;
     if (historyEdits) {
@@ -240,7 +254,7 @@ export class AnthropicModel implements BaseModel<ClaudeModels> {
       const stream = await this.#client.messages.create(
         {
           model: modelId,
-          max_tokens: options?.maxTokens ?? DEFAULT_MAX_TOKENS,
+          max_tokens: options?.maxTokens ?? this.#maxTokens,
           thinking: this.#thinkingFrom(modelId, options?.thinking),
           system,
           tools: tools?.length ? anthropicToolsFrom(tools) : undefined,

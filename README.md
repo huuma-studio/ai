@@ -188,6 +188,9 @@ const model = anthropic({
 });
 ```
 
+Answers may take up to 64000 output tokens; `maxTokens` next to these options
+changes that, e.g. for a model with a lower limit.
+
 To have Claude answer without calling tools, pass
 `options: { toolChoice: { type: "none" } }` and keep `tools`: leaving them out
 would invalidate the cache and Claude's earlier thinking.
