@@ -983,7 +983,7 @@ test("OpenAIModel.stream requests usage and yields a final usage chunk", async (
               prompt_tokens: 9,
               completion_tokens: 12,
               total_tokens: 21,
-              prompt_tokens_details: { cached_tokens: 4 },
+              prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 2 },
               completion_tokens_details: { reasoning_tokens: 3 },
             },
           },
@@ -1029,6 +1029,7 @@ test("OpenAIModel.stream requests usage and yields a final usage chunk", async (
       outputTokens: 12,
       totalTokens: 21,
       cacheReadInputTokens: 4,
+      cacheWriteInputTokens: 2,
       thinkingTokens: 3,
     },
   });

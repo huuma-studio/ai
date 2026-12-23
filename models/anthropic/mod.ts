@@ -320,6 +320,7 @@ interface AnthropicUsageLike {
   output_tokens?: number | null;
   cache_creation_input_tokens?: number | null;
   cache_read_input_tokens?: number | null;
+  output_tokens_details?: { thinking_tokens?: number | null } | null;
 }
 
 /**
@@ -356,6 +357,9 @@ function anthropicUsageFrom(
   }
   if (typeof usage.cache_creation_input_tokens === "number") {
     result.cacheWriteInputTokens = usage.cache_creation_input_tokens;
+  }
+  if (typeof usage.output_tokens_details?.thinking_tokens === "number") {
+    result.thinkingTokens = usage.output_tokens_details.thinking_tokens;
   }
   if (uncached !== undefined) {
     result.inputTokens =

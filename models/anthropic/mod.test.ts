@@ -591,7 +591,10 @@ function messagesResponse(message: any): Response {
     {
       type: "message_delta",
       delta: { stop_reason: message.stop_reason, stop_sequence: null },
-      usage: { output_tokens: message.usage.output_tokens },
+      usage: {
+        output_tokens: message.usage.output_tokens,
+        output_tokens_details: message.usage.output_tokens_details,
+      },
     },
     { type: "message_stop" },
   );
@@ -1060,6 +1063,7 @@ function recordedModel(
             cache_read_input_tokens: 5000,
             cache_creation_input_tokens: 95,
             output_tokens: 7,
+            output_tokens_details: { thinking_tokens: 3 },
           },
         }),
       );
@@ -1071,7 +1075,7 @@ function recordedModel(
 const hi: Message[] = [{ role: "user", contents: "Hi" }];
 const BINDING_BETA = "thinking-binding-controls-2026-08-01";
 
-test("AnthropicModel counts cached tokens as input", async () => {
+test("AnthropicModel counts cached tokens as input and reports thinking tokens", async () => {
   const { usage } = await recordedModel().model.generate({
     modelId: "claude-opus-4-8",
     messages: hi,
@@ -1081,6 +1085,7 @@ test("AnthropicModel counts cached tokens as input", async () => {
     outputTokens: 7,
     cacheReadInputTokens: 5000,
     cacheWriteInputTokens: 95,
+    thinkingTokens: 3,
     totalTokens: 5107,
   });
 });

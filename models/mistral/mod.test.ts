@@ -638,6 +638,12 @@ test("mistralUsageFrom maps usage correctly", () => {
   });
 });
 
+test("mistralUsageFrom maps cached prompt tokens", () => {
+  expect(
+    mistralUsageFrom({ promptTokens: 10, promptTokensDetails: { cachedTokens: 8 } }),
+  ).toStrictEqual({ inputTokens: 10, cacheReadInputTokens: 8 });
+});
+
 test("mistralUsageFrom returns undefined for empty usage", () => {
   expect(mistralUsageFrom(undefined)).toStrictEqual(undefined);
   expect(mistralUsageFrom({})).toStrictEqual(undefined);

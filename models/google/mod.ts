@@ -222,7 +222,13 @@ async function* streamMessages(
   }
 }
 
-/** Maps Gemini usage metadata to the normalized {@link ModelUsage}. */
+/**
+ * Maps Gemini usage metadata to the normalized {@link ModelUsage}.
+ *
+ * Gemini counts thoughts apart from the candidates, and tool-use prompts apart
+ * from the prompt. They're added to `outputTokens` and `inputTokens`, so both
+ * mean the same as with the other adapters.
+ */
 export function googleUsageFrom(
   metadata: GenerateContentResponseUsageMetadata | undefined,
 ): ModelUsage | undefined {
@@ -231,11 +237,11 @@ export function googleUsageFrom(
   }
 
   const result: ModelUsage = {};
-  if (metadata.promptTokenCount !== undefined) {
-    result.inputTokens = metadata.promptTokenCount;
+  if (metadata.promptTokenCount !== undefined || metadata.toolUsePromptTokenCount !== undefined) {
+    result.inputTokens = (metadata.promptTokenCount ?? 0) + (metadata.toolUsePromptTokenCount ?? 0);
   }
-  if (metadata.candidatesTokenCount !== undefined) {
-    result.outputTokens = metadata.candidatesTokenCount;
+  if (metadata.candidatesTokenCount !== undefined || metadata.thoughtsTokenCount !== undefined) {
+    result.outputTokens = (metadata.candidatesTokenCount ?? 0) + (metadata.thoughtsTokenCount ?? 0);
   }
   if (metadata.totalTokenCount !== undefined) {
     result.totalTokens = metadata.totalTokenCount;

@@ -441,6 +441,11 @@ export function usageFrom(
     result.cacheReadInputTokens = cachedTokens;
   }
 
+  const cacheWriteTokens = usage.prompt_tokens_details?.cache_write_tokens;
+  if (cacheWriteTokens !== undefined) {
+    result.cacheWriteInputTokens = cacheWriteTokens;
+  }
+
   const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
   if (reasoningTokens !== undefined) {
     result.thinkingTokens = reasoningTokens;

@@ -434,11 +434,23 @@ test("googleUsageFrom maps usage metadata to normalized usage", () => {
     }),
   ).toStrictEqual({
     inputTokens: 9,
-    outputTokens: 12,
+    // Candidates and thoughts.
+    outputTokens: 21,
     totalTokens: 30,
     cacheReadInputTokens: 4,
     thinkingTokens: 9,
   });
+});
+
+test("googleUsageFrom counts tool-use prompts as input", () => {
+  expect(
+    googleUsageFrom({
+      promptTokenCount: 9,
+      toolUsePromptTokenCount: 6,
+      thoughtsTokenCount: 5,
+      totalTokenCount: 20,
+    }),
+  ).toStrictEqual({ inputTokens: 15, outputTokens: 5, totalTokens: 20, thinkingTokens: 5 });
 });
 
 test("googleUsageFrom only maps reported fields", () => {
