@@ -412,6 +412,9 @@ export function mistralUsageFrom(usage: UsageInfo | null | undefined): ModelUsag
   if (usage.totalTokens !== undefined) {
     result.totalTokens = usage.totalTokens;
   }
+  if (usage.promptTokensDetails?.cachedTokens !== undefined) {
+    result.cacheReadInputTokens = usage.promptTokensDetails.cachedTokens;
+  }
 
   return Object.keys(result).length > 0 ? result : undefined;
 }
