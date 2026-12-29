@@ -16,7 +16,7 @@ import type {
 } from "../../src/mod.ts";
 import type { Tool } from "../../src/tools/tool.ts";
 import { deadlineFrom } from "../../src/model/deadline.ts";
-import { modelToolCallsFrom, textFrom, toolOutputString } from "./shared.ts";
+import { modelToolCallsFrom, textFrom, toolOutputString } from "../shared.ts";
 
 /** OpenAI model identifiers for the Responses API. */
 export type OpenAIResponsesModels = OpenAI.ResponsesModel | (string & {});

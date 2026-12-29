@@ -30,7 +30,7 @@ import OpenAI, { type ClientOptions } from "openai";
 import type { Tool } from "../../src/tools/tool.ts";
 import type { JSONSchema } from "@huuma/validate";
 import { deadlineFrom } from "../../src/model/deadline.ts";
-import { modelToolCallsFrom, textFrom, toolOutputString } from "./shared.ts";
+import { modelToolCallsFrom, textFrom, toolOutputString } from "../shared.ts";
 
 export * from "./responses.ts";
 

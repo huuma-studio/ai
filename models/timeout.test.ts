@@ -1,6 +1,15 @@
 import { expect, test } from "vite-plus/test";
 import type { BaseModel, Message } from "../src/model/mod.ts";
-import { anthropic, google, mistral, ollama, openai, openaiResponses, zai } from "./mod.ts";
+import {
+  anthropic,
+  google,
+  googleInteractions,
+  mistral,
+  ollama,
+  openai,
+  openaiResponses,
+  zai,
+} from "./mod.ts";
 
 /**
  * A deadline must reject a model call that never responds within bounds
@@ -19,6 +28,7 @@ const adapters: [string, () => BaseModel<string>, string][] = [
   ["anthropic", () => anthropic({ apiKey: "test", maxRetries: 0 }), "claude-opus-4-7"],
   ["mistral", () => mistral({ apiKey: "test" }), "mistral-large-latest"],
   ["google", () => google({ apiKey: "test" }), "gemini-3-pro-preview"],
+  ["google interactions", () => googleInteractions({ apiKey: "test" }), "gemini-helium"],
   ["ollama", () => ollama({ host: "http://localhost:11434" }), "llama3"],
 ];
 

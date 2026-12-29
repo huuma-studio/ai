@@ -1,6 +1,15 @@
 import { expect, test } from "vite-plus/test";
 import type { BaseModel, Message } from "../src/model/mod.ts";
-import { anthropic, google, mistral, ollama, openai, openaiResponses, zai } from "./mod.ts";
+import {
+  anthropic,
+  google,
+  googleInteractions,
+  mistral,
+  ollama,
+  openai,
+  openaiResponses,
+  zai,
+} from "./mod.ts";
 
 /**
  * Every adapter must hand the caller's signal to the transport, so that
@@ -16,6 +25,7 @@ const adapters: [string, () => BaseModel<string>, string][] = [
   ["anthropic", () => anthropic({ apiKey: "test", maxRetries: 0 }), "claude-opus-4-7"],
   ["mistral", () => mistral({ apiKey: "test" }), "mistral-large-latest"],
   ["google", () => google({ apiKey: "test" }), "gemini-3-pro-preview"],
+  ["google interactions", () => googleInteractions({ apiKey: "test" }), "gemini-helium"],
   ["ollama", () => ollama({ host: "http://localhost:11434" }), "llama3"],
 ];
 

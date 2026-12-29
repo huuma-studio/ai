@@ -7,7 +7,7 @@
  *
  * const model = google({ apiKey: process.env.GOOGLE_API_KEY });
  * const result = await model.generate({
- *   modelId: "gemini-2.5-flash",
+ *   modelId: "gemini-helium",
  *   messages: [{ role: "user", contents: "Hello!" }],
  * });
  * ```
@@ -40,36 +40,24 @@ import { fileSourceFrom } from "../../src/model/mod.ts";
 import type { Tool } from "../../src/tools/tool.ts";
 import { deadlineFrom } from "../../src/model/deadline.ts";
 
-// Shutdown date: October 16, 2026
-type Gemini_2_5_Flash_Light = "gemini-2.5-flash-lite";
-// Shutdown date: October 16, 2026
-type Gemini_2_5_Flash = "gemini-2.5-flash";
-// Shutdown date: October 16, 2026
-type Gemini_2_5_Pro = "gemini-2.5-pro";
-
-// No shutdown date announced
-type Gemini_3_Flash_Preview = "gemini-3-flash-preview";
-// No shutdown date announced
-type Gemini_3_1_Pro_Preview = "gemini-3-1-pro-preview";
-// Shutdown date: May 7, 2027
-type Gemini_3_1_Flash_Lite = "gemini-3.1-flash-lite";
-// No shutdown date announced
-type Gemini_3_5_Flash = "gemini-3.5-flash";
+export * from "./interactions.ts";
 
 /**
  * Google Gemini model identifiers.
  *
- * Known aliases are listed for autocompletion, while the open string branch
+ * Known ones are listed for autocompletion, while the open string branch
  * keeps the wrapper usable with newly released models.
  */
 export type GeminiModels =
-  | Gemini_2_5_Flash_Light
-  | Gemini_2_5_Flash
-  | Gemini_2_5_Pro
-  | Gemini_3_Flash_Preview
-  | Gemini_3_1_Pro_Preview
-  | Gemini_3_1_Flash_Lite
-  | Gemini_3_5_Flash
+  | "gemini-4-carbon"
+  | "gemini-4-neon"
+  | "gemini-helium"
+  | "gemini-4-hydrogen"
+  | "gemini-3.8-flash"
+  | "gemini-3.6-flash"
+  | "gemini-3.5-flash-lite"
+  | "gemini-3.1-flash-lite"
+  | "gemini-3.1-pro-preview"
   | (string & {});
 
 /** Options for configuring the Google GenAI client. */
@@ -117,7 +105,12 @@ export interface GoogleGenAiGenerateOptions {
   timeout?: number;
 }
 
-/** Google Gemini adapter implementing the common model interface. */
+/**
+ * Google Gemini adapter implementing the common model interface.
+ *
+ * It calls `generateContent`, which Google supports but considers legacy;
+ * {@link GoogleInteractionsModel} calls its successor.
+ */
 export class GoogleGenAIModel implements BaseModel {
   #model: GoogleGenAI;
 
