@@ -1,9 +1,9 @@
 /**
- * Helpers shared by the OpenAI Chat Completions and Responses adapters.
+ * Helpers shared by the OpenAI and Google Interactions adapters.
  *
  * @module
  */
-import type { ModelMessage, TextContent, ToolCallContent } from "../../src/mod.ts";
+import type { ModelMessage, TextContent, ToolCallContent } from "../src/mod.ts";
 
 /** The tool calls of a model message, also when only its contents carry them. */
 export function modelToolCallsFrom(message: ModelMessage): ToolCallContent["toolCall"][] {
@@ -21,7 +21,7 @@ export function textFrom(contents: string | TextContent[]): string {
 }
 
 /**
- * Serializes a tool execution result into the single string OpenAI takes as
+ * Serializes a tool execution result into the single string providers take as
  * a tool's output. Errors take precedence over output, and non-string
  * payloads are JSON-encoded.
  */

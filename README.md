@@ -196,6 +196,35 @@ of `stream()` into one message yourself, concatenate their
 `thinkingMeta.blocks` too. Encrypted reasoning only works with the OpenAI
 organization it was made for.
 
+### Gemini Interactions API
+
+`google()` calls `generateContent`, which Google supports but considers legacy.
+`googleInteractions()` calls its successor, the API Google recommends and
+releases new capabilities for:
+
+```typescript
+import { agent } from "@huuma/ai/agent";
+import { googleInteractions } from "@huuma/ai/models/google";
+import { cli } from "@huuma/ai/tools";
+
+const assistant = agent({
+  model: googleInteractions({ apiKey: process.env.GEMINI_API_KEY }),
+  modelId: "gemini-helium",
+  systemPrompt: "You are a concise TypeScript assistant.",
+  tools: [cli({ allowedCommands: ["node"] })],
+});
+```
+
+Requests are stateless (`store: false`): by default, Google would keep them for
+up to 55 days. The model's thoughts come back signed in `thinkingMeta.blocks`
+and are sent again with the history, as Google requires. Agents do this on their
+own; if you merge the chunks of `stream()` into one message yourself,
+concatenate their `thinkingMeta.blocks` too.
+
+To have Gemini answer without calling tools, pass
+`options: { generation_config: { tool_choice: "none" } }` and keep `tools`:
+leaving them out would invalidate its prompt cache.
+
 ### Claude in long conversations
 
 Agents and chats send their whole history with every call, and may compact it
@@ -294,7 +323,7 @@ What each adapter supports:
 | OpenAI | ✓ | ✓ (base64 only) | ✓ wav/mp3 (base64 only) | ✓ images only |
 | OpenAI Responses | ✓ | ✓ | ✗ | ✓ image + PDF |
 | Z.AI | ✓ | ✓ (base64 only) | ✓ wav/mp3 (base64 only) | ✓ images only |
-| Google Gemini | ✓ | ✓ | ✓ (+ video) | ✓ |
+| Google Gemini (both APIs) | ✓ | ✓ | ✓ (+ video) | ✓ |
 | Mistral | ✓ | ✓ (URL only) | ✓ | ✓ |
 | Ollama | ✓ (base64 only) | ✗ | ✗ | ✗ |
 
@@ -331,7 +360,7 @@ the model in a provider-dependent way:
 | Provider | Delivery |
 | --- | --- |
 | Anthropic | native — content blocks inside `tool_result` |
-| Google Gemini | native — `FunctionResponse` parts |
+| Google Gemini | native — `FunctionResponse` parts, or content of `function_result` |
 | OpenAI | synthetic user message after the tool messages |
 | OpenAI Responses | native — parts of `function_call_output` |
 | Z.AI | synthetic user message after the tool messages |
