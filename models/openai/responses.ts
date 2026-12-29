@@ -202,6 +202,9 @@ function requestFrom({
   "stream"
 > {
   return {
+    // Without storing, reasoning comes back encrypted by default. Asking for it
+    // with `include: ["reasoning.encrypted_content"]` is legacy:
+    // https://developers.openai.com/api/docs/guides/reasoning
     store: false,
     ...options,
     model: modelId,
