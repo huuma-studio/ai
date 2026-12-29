@@ -1,5 +1,8 @@
 /**
- * OpenAI chat-completions model adapter for the Huuma AI model interface.
+ * OpenAI model adapters for the Huuma AI model interface: {@link openai} for
+ * the Chat Completions API, which OpenAI-compatible providers offer too, and
+ * {@link openaiResponses} for the Responses API, which OpenAI's reasoning
+ * models need to call tools.
  *
  * @example
  * ```typescript
@@ -27,6 +30,9 @@ import OpenAI, { type ClientOptions } from "openai";
 import type { Tool } from "../../src/tools/tool.ts";
 import type { JSONSchema } from "@huuma/validate";
 import { deadlineFrom } from "../../src/model/deadline.ts";
+import { modelToolCallsFrom, textFrom, toolOutputString } from "./shared.ts";
+
+export * from "./responses.ts";
 
 /** Vendor extension used by reasoning-capable OpenAI-compatible providers. */
 export interface ReasoningExtension {
@@ -517,26 +523,12 @@ export function isPopulatedModelMessage(message: ModelMessage): boolean {
   );
 }
 
-function modelToolCallsFrom(message: ModelMessage): ToolCallContent["toolCall"][] {
-  if (message.toolCalls.length > 0) {
-    return message.toolCalls;
-  }
-
-  return message.contents
-    .filter((content): content is ToolCallContent => "toolCall" in content)
-    .map((content) => content.toolCall);
-}
-
 function parseToolArguments(argumentsJSON: string): JSONSchema {
   try {
     return argumentsJSON ? JSON.parse(argumentsJSON) : {};
   } catch {
     return {};
   }
-}
-
-function textFrom(contents: string | TextContent[]): string {
-  return typeof contents === "string" ? contents : contents.map((content) => content.text).join("");
 }
 
 /**
@@ -613,28 +605,6 @@ function filePartFrom(file: FileContent["file"]): OpenAI.Chat.ChatCompletionCont
   }
 
   throw new RangeError(`OpenAI adapter does not support file content of type "${file.mimeType}"`);
-}
-
-/**
- * Serializes a tool execution result into the single string OpenAI's
- * `role: "tool"` message requires. Errors take precedence over output,
- * and non-string payloads are JSON-encoded.
- */
-function toolOutputString(result: { output?: unknown; error?: unknown }): string {
-  const value = result.error ?? result.output;
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return value;
-
-  // Last resort for values JSON cannot encode (functions, symbols, bigints,
-  // cycles): their default string form is better than no output.
-  try {
-    const json = JSON.stringify(value);
-    // oxlint-disable-next-line typescript/no-base-to-string
-    return json ?? String(value);
-  } catch {
-    // oxlint-disable-next-line typescript/no-base-to-string
-    return String(value);
-  }
 }
 
 /**

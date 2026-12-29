@@ -169,6 +169,33 @@ adapter round-trips `reasoning_content` in assistant messages so that prior
 thinking state carries across tool-call iterations — sending incomplete or
 missing thinking blocks degrades model performance and cache hit rates.
 
+### OpenAI Responses API
+
+`openai()` calls Chat Completions, which OpenAI-compatible providers offer too.
+OpenAI's newer reasoning models only call tools while they reason through the
+Responses API; use `openaiResponses()` for them:
+
+```typescript
+import { agent } from "@huuma/ai/agent";
+import { openaiResponses } from "@huuma/ai/models/openai";
+import { cli } from "@huuma/ai/tools";
+
+const assistant = agent({
+  model: openaiResponses({ apiKey: process.env.OPENAI_API_KEY }),
+  modelId: "gpt-5.5",
+  systemPrompt: "You are a concise TypeScript assistant.",
+  tools: [cli({ allowedCommands: ["node"] })],
+});
+```
+
+Requests are stateless (`store: false`): OpenAI keeps nothing of the
+conversation. The model's reasoning comes back encrypted in
+`thinkingMeta.blocks` and is sent again with the history, so the model goes on
+from it after a tool call. Agents do this on their own; if you merge the chunks
+of `stream()` into one message yourself, concatenate their
+`thinkingMeta.blocks` too. Encrypted reasoning only works with the OpenAI
+organization it was made for.
+
 ### Claude in long conversations
 
 Agents and chats send their whole history with every call, and may compact it
@@ -265,6 +292,7 @@ What each adapter supports:
 | --- | --- | --- | --- | --- |
 | Anthropic | ✓ (jpeg/png/gif/webp as base64) | ✓ | ✗ | ✓ image + PDF |
 | OpenAI | ✓ | ✓ (base64 only) | ✓ wav/mp3 (base64 only) | ✓ images only |
+| OpenAI Responses | ✓ | ✓ | ✗ | ✓ image + PDF |
 | Z.AI | ✓ | ✓ (base64 only) | ✓ wav/mp3 (base64 only) | ✓ images only |
 | Google Gemini | ✓ | ✓ | ✓ (+ video) | ✓ |
 | Mistral | ✓ | ✓ (URL only) | ✓ | ✓ |
@@ -305,6 +333,7 @@ the model in a provider-dependent way:
 | Anthropic | native — content blocks inside `tool_result` |
 | Google Gemini | native — `FunctionResponse` parts |
 | OpenAI | synthetic user message after the tool messages |
+| OpenAI Responses | native — parts of `function_call_output` |
 | Z.AI | synthetic user message after the tool messages |
 | Mistral | synthetic user message after the tool messages |
 | Ollama | synthetic user message (base64 images only) |
