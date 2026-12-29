@@ -108,7 +108,13 @@ export type GoogleStepBlockMeta =
       /** How much of the message's text, after that of earlier blocks, is this step's. */
       length: number;
     }
-  | { type: "function_call"; provider: "google"; id: string };
+  | {
+      type: "function_call";
+      provider: "google";
+      id: string;
+      /** The call's own signature, if it came with one. */
+      signature?: string;
+    };
 
 /**
  * Wrapper around the Interactions API of the official Google GenAI SDK
@@ -301,7 +307,10 @@ function replayedStepsFrom(message: ModelMessage): Interactions.Step[] | undefin
       const call = calls.get(block.id);
       if (!call) return undefined;
       calls.delete(block.id);
-      steps.push(functionCallFrom(call));
+      steps.push({
+        ...functionCallFrom(call),
+        ...(block.signature !== undefined && { signature: block.signature }),
+      });
     }
   }
   if (at !== text.length || calls.size) return undefined;
@@ -390,7 +399,15 @@ function blockFrom(step: Interactions.Step): GoogleStepBlockMeta | undefined {
     return length ? { type: "model_output", provider: "google", length } : undefined;
   }
   if (step.type === "function_call") {
-    return { type: "function_call", provider: "google", id: step.id };
+    // Not in the SDK's types, but in Google's streaming example:
+    // https://ai.google.dev/gemini-api/docs/function-calling#stream-function-call-arguments
+    const { signature } = step as { signature?: string };
+    return {
+      type: "function_call",
+      provider: "google",
+      id: step.id,
+      ...(signature !== undefined && { signature }),
+    };
   }
   return { type: "step", provider: "google", step };
 }

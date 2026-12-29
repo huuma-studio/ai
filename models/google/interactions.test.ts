@@ -42,7 +42,8 @@ const interleaved = [
   thought("sig-1", "First, then"),
   said("Let me look. "),
   thought("sig-2", "Now b"),
-  call("call_a", { query: "a" }),
+  // Calls may be signed too.
+  { ...call("call_a", { query: "a" }), signature: "sig-call" },
   said("And b."),
   call("call_b", { query: "b" }),
 ];
@@ -202,7 +203,7 @@ test("generate sends a stateless request and normalizes the interaction", async 
 });
 
 test("an agent's model gets its thoughts back with the tool's result", async () => {
-  const first = [thought("sig-1"), call("call_a", { query: "a" })];
+  const first = [thought("sig-1"), { ...call("call_a", { query: "a" }), signature: "sig-call" }];
   const { model, bodies } = fake(interaction(first), interaction([said("Done")]));
   await agent({ model, modelId, systemPrompt: "", tools: [lookup] }).run("Look up a");
 
